@@ -79,6 +79,58 @@ function Write-CrashLog([string]$CrashDir, [string]$fileName, [int]$ageDays, [st
     return $f
 }
 
+function New-CookieDb {
+    param([string]$Path, [int]$AuthCookies, [int]$OtherCookies = 0)
+    $js = @'
+const { DatabaseSync } = require("node:sqlite");
+const fs = require("node:fs");
+const [p, a, o] = process.argv.slice(2);
+try { fs.rmSync(p, { force: true }); } catch {}
+const db = new DatabaseSync(p);
+db.exec("create table cookies (name text, value text)");
+const ins = db.prepare("insert into cookies(name,value) values (?,?)");
+for (let i = 0; i < Number(a); i++) ins.run("dsh-auth-c" + i, "token-" + i);
+for (let i = 0; i < Number(o); i++) ins.run("other-c" + i, "x");
+db.close();
+'@
+    $tmp = Join-Path $env:TEMP ('dsh-cookie-mk-' + [guid]::NewGuid().ToString('N') + '.cjs')
+    try {
+        [System.IO.File]::WriteAllText($tmp, $js, (New-Object System.Text.UTF8Encoding($false)))
+        $out = & node '--no-warnings' $tmp $Path $AuthCookies $OtherCookies 2>&1
+        return @{ ok = ($LASTEXITCODE -eq 0); detail = (($out | Out-String).Trim()) }
+    } catch {
+        return @{ ok = $false; detail = $_.Exception.Message }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-CookieSummary {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @{ ok = $false; auth = -1; other = -1; detail = 'missing' } }
+    $js = @'
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[2], { readOnly: true });
+const a = db.prepare("select count(*) as c from cookies where name like 'dsh-auth-%'").get().c;
+const o = db.prepare("select count(*) as c from cookies where name not like 'dsh-auth-%'").get().c;
+console.log(a + "," + o);
+db.close();
+'@
+    $tmp = Join-Path $env:TEMP ('dsh-cookie-rd-' + [guid]::NewGuid().ToString('N') + '.cjs')
+    try {
+        [System.IO.File]::WriteAllText($tmp, $js, (New-Object System.Text.UTF8Encoding($false)))
+        $out = (& node '--no-warnings' $tmp $Path 2>$null) -join ''
+        if ($LASTEXITCODE -eq 0 -and $out -match '^(\d+),(\d+)$') {
+            return @{ ok = $true; auth = [int]$Matches[1]; other = [int]$Matches[2]; detail = $out }
+        }
+        return @{ ok = $false; auth = -1; other = -1; detail = $out }
+    } catch {
+        return @{ ok = $false; auth = -1; other = -1; detail = $_.Exception.Message }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function New-FreshProcess([string]$title) {
     return Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', ('title ' + $title) -PassThru
 }
@@ -125,7 +177,8 @@ function Invoke-Watchdog {
         [string]$Dir,
         [hashtable]$Extra = @{},
         [string]$ProcessName = 'cmd',
-        [string]$ProfileDir = ''
+        [string]$ProfileDir = '',
+        [int]$StartupWatchSeconds = 10
     )
     if (-not $ProfileDir) { $ProfileDir = Join-Path $Dir 'profile' }
     $a = @(
@@ -135,7 +188,7 @@ function Invoke-Watchdog {
         '-CrashLogDir',  (Join-Path $Dir 'crash'),
         '-LogDir',       (Join-Path $Dir 'logs'),
         '-ProcessName',  $ProcessName,
-        '-WaitSeconds', '1', '-StartupWatchSeconds', '10',
+        '-WaitSeconds', '1', '-StartupWatchSeconds', [string]$StartupWatchSeconds,
         '-KeepProcesses', '-NoRelaunch', '-NoNotice'
     )
     foreach ($k in $Extra.Keys) {
@@ -146,6 +199,39 @@ function Invoke-Watchdog {
     # 且 -ArgumentList 拼接时不加引号，带空格的路径会被截断。
     & $Ps51 @a 2>$null | Out-Null
     return $LASTEXITCODE
+}
+
+function Start-WatchdogAsync {
+    param(
+        [string]$Dir,
+        [hashtable]$Extra = @{},
+        [string]$ProcessName = 'ping',
+        [int]$StartupWatchSeconds = 10
+    )
+    $a = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Watchdog,
+        '-ProfileName', 'desktop', '-ProfileDir', (Join-Path $Dir 'profile'),
+        '-SnapshotRoot', (Join-Path $Dir 'snap'),
+        '-CrashLogDir',  (Join-Path $Dir 'crash'),
+        '-LogDir',       (Join-Path $Dir 'logs'),
+        '-ProcessName',  $ProcessName,
+        '-WaitSeconds', '1', '-StartupWatchSeconds', [string]$StartupWatchSeconds,
+        '-KeepProcesses', '-NoRelaunch', '-NoNotice'
+    )
+    foreach ($k in $Extra.Keys) {
+        $a += ('-' + $k)
+        if ($Extra[$k] -ne $true) { $a += [string]$Extra[$k] }
+    }
+    $quoted = @()
+    foreach ($x in $a) {
+        if ($x -match '\s') { $quoted += ('"' + $x + '"') } else { $quoted += $x }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Ps51
+    $psi.Arguments = ($quoted -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($psi)
 }
 
 function Invoke-Restore {
@@ -172,23 +258,31 @@ function Invoke-Preflight {
     param(
         [string]$Dir,
         [int]$Cookies = 0,
-        [hashtable]$Extra = @{}
+        [hashtable]$Extra = @{},
+        [switch]$RealSqlite,
+        [int]$OtherCookies = 0,
+        [switch]$WithPopup
     )
     $cookieDir = Join-Path $Dir 'net'
     if (-not (Test-Path -LiteralPath $cookieDir)) { New-Item -ItemType Directory -Path $cookieDir -Force | Out-Null }
     $db = Join-Path $cookieDir 'Cookies'
-    # 故意写成非 sqlite 的字节流：node:sqlite 打不开会自动退回字节扫描（method=byte-scan）
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('SQLite format 3')
-    for ($i = 1; $i -le $Cookies; $i++) { [void]$sb.Append(' dsh-auth-c' + $i + ' ') }
-    [System.IO.File]::WriteAllText($db, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    if ($RealSqlite) {
+        $mk = New-CookieDb -Path $db -AuthCookies $Cookies -OtherCookies $OtherCookies
+        if (-not $mk.ok) { throw ('New-CookieDb failed: ' + $mk.detail) }
+    } else {
+        # 故意写成非 sqlite 的字节流：node:sqlite 打不开会自动退回字节扫描（method=byte-scan）
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('SQLite format 3')
+        for ($i = 1; $i -le $Cookies; $i++) { [void]$sb.Append(' dsh-auth-c' + $i + ' ') }
+        [System.IO.File]::WriteAllText($db, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    }
 
     $a = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Preflight,
         '-CookieDir', $cookieDir,
-        '-LogDir',    (Join-Path $Dir 'logs'),
-        '-NoPopup'
+        '-LogDir',    (Join-Path $Dir 'logs')
     )
+    if (-not $WithPopup) { $a += '-NoPopup' }
     foreach ($k in $Extra.Keys) {
         $a += ('-' + $k)
         if ($Extra[$k] -ne $true) { $a += [string]$Extra[$k] }
@@ -351,6 +445,187 @@ $cases = [ordered]@{
         $r = Invoke-Preflight -Dir $d -Cookies 40 -Extra @{ CleanCount = 30 }
         Assert 'p6 throttled'        ($r.log -match 'clean prompt throttled') $r.log
         Assert 'p6 db kept'          (Test-Path -LiteralPath $r.db) $r.db
+    }
+
+    'q1-clean-request-balances' = {
+        $d = New-Case 'q1-clean-request-balances'
+        $logs = Join-Path $d 'logs'
+        $req = Join-Path $logs 'clean-request.json'
+        Set-Content -LiteralPath $req -Value '{}' -Encoding UTF8
+        $t0 = Get-Date
+        $r = Invoke-Preflight -Dir $d -Cookies 40 -RealSqlite -OtherCookies 2 -Extra @{ CleanCount = 30 } -WithPopup
+        $elapsed = ((Get-Date) - $t0).TotalSeconds
+        Assert 'q1 exit 0' ($r.code -eq 0) ('code=' + $r.code)
+        Assert 'q1 log clean OK' ($r.log -match 'clean OK') $r.log
+        Assert 'q1 request consumed' (-not (Test-Path -LiteralPath $req)) $r.log
+        Assert 'q1 done file written' ((Get-ChildItem -LiteralPath $logs -Filter 'clean-done-*.json' -ErrorAction SilentlyContinue).Count -eq 1) $r.log
+        $bak = Get-ChildItem -LiteralPath (Join-Path $d 'net') -Filter 'Cookies.bak-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+        Assert 'q1 backup exists' ($null -ne $bak) ''
+        $sum = Get-CookieSummary -Path $r.db
+        Assert 'q1 auth cookies removed' ($sum.ok -and $sum.auth -eq 0) $sum.detail
+        Assert 'q1 non-auth cookies kept' ($sum.other -eq 2) $sum.detail
+        if ($bak) {
+            $bsum = Get-CookieSummary -Path $bak.FullName
+            Assert 'q1 backup has 40 auth cookies' ($bsum.ok -and $bsum.auth -eq 40) $bsum.detail
+        }
+        Assert 'q1 automatic path did not block on popup' ($elapsed -lt 8) ('elapsed=' + $elapsed)
+    }
+
+    'q2-clean-request-fallback' = {
+        $d = New-Case 'q2-clean-request-fallback'
+        $logs = Join-Path $d 'logs'
+        $req = Join-Path $logs 'clean-request.json'
+        Set-Content -LiteralPath $req -Value '{}' -Encoding UTF8
+        $t0 = Get-Date
+        $r = Invoke-Preflight -Dir $d -Cookies 40 -WithPopup
+        $elapsed = ((Get-Date) - $t0).TotalSeconds
+        Assert 'q2 exit 0' ($r.code -eq 0) ('code=' + $r.code)
+        Assert 'q2 logged whole-file rebuild' ($r.log -match '整个 Cookies 文件已重建') $r.log
+        Assert 'q2 request consumed' (-not (Test-Path -LiteralPath $req)) $r.log
+        Assert 'q2 cookies file removed' (-not (Test-Path -LiteralPath $r.db)) $r.db
+        Assert 'q2 backup kept' ((Get-ChildItem -LiteralPath (Join-Path $d 'net') -Filter 'Cookies.bak-*' -ErrorAction SilentlyContinue).Count -eq 1) ''
+        Assert 'q2 automatic fallback did not block on popup' ($elapsed -lt 8) ('elapsed=' + $elapsed)
+    }
+
+    'q3-manual-clean-sqlite' = {
+        $d = New-Case 'q3-manual-clean-sqlite'
+        $r = Invoke-Preflight -Dir $d -Cookies 35 -RealSqlite -OtherCookies 3 -Extra @{ Clean = $true; CleanCount = 30 }
+        Assert 'q3 exit 0' ($r.code -eq 0) ('code=' + $r.code)
+        Assert 'q3 log clean requested manually' ($r.log -match 'clean requested \(switch=True, file=False\)') $r.log
+        Assert 'q3 log clean OK' ($r.log -match 'clean OK') $r.log
+        $sum = Get-CookieSummary -Path $r.db
+        Assert 'q3 auth cookies removed' ($sum.ok -and $sum.auth -eq 0) $sum.detail
+        Assert 'q3 non-auth cookies kept' ($sum.other -eq 3) $sum.detail
+    }
+
+    'q4-clean-failure-keeps-request' = {
+        $d = New-Case 'q4-clean-failure-keeps-request'
+        $logs = Join-Path $d 'logs'
+        $req = Join-Path $logs 'clean-request.json'
+        Set-Content -LiteralPath $req -Value '{}' -Encoding UTF8
+        $net = Join-Path $d 'net'
+        New-Item -ItemType Directory -Path $net -Force | Out-Null
+        $startSec = Get-Date
+        $streams = @()
+        try {
+            # 提前锁住接下来 12 秒内所有可能的备份目标，逼备份失败
+            for ($i = 0; $i -lt 12; $i++) {
+                $ts = $startSec.AddSeconds($i).ToString('yyyyMMdd-HHmmss')
+                $bp = Join-Path $net ('Cookies.bak-' + $ts)
+                if (-not (Test-Path -LiteralPath $bp)) {
+                    $fs = [System.IO.File]::Open($bp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                    $streams += $fs
+                }
+            }
+            $t0 = Get-Date
+            $r = Invoke-Preflight -Dir $d -Cookies 35 -RealSqlite -Extra @{ CleanCount = 30 } -WithPopup
+            $elapsed = ((Get-Date) - $t0).TotalSeconds
+        } finally {
+            foreach ($s in $streams) { try { $s.Close(); $s.Dispose() } catch {} }
+            Get-ChildItem -LiteralPath $net -Filter 'Cookies.bak-*' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Assert 'q4 exit 0' ($r.code -eq 0) ('code=' + $r.code)
+        Assert 'q4 request kept' (Test-Path -LiteralPath $req) $r.log
+        Assert 'q4 logged clean FAILED' ($r.log -match 'clean FAILED, request kept for next boot') $r.log
+        Assert 'q4 automatic failure did not block on popup' ($elapsed -lt 8) ('elapsed=' + $elapsed)
+        $sum = Get-CookieSummary -Path $r.db
+        Assert 'q4 auth cookies untouched' ($sum.ok -and $sum.auth -eq 35) $sum.detail
+    }
+
+    'w1-late-crash-during-window-wait' = {
+        $d = New-Case 'w1-late-crash-during-window-wait'
+        $ping = Start-Process -FilePath 'ping.exe' -ArgumentList '127.0.0.1', '-n', '30' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 500
+            $p = Start-WatchdogAsync -Dir $d -ProcessName 'ping' -StartupWatchSeconds 4
+            $log = ''
+            $deadline = (Get-Date).AddSeconds(5)
+            do {
+                Start-Sleep -Milliseconds 150
+                $log = Get-WatchdogLog $d
+            } while ((Get-Date) -lt $deadline -and ($log -notmatch 'check: new-crash-logs=0'))
+            Assert 'w1 initial check saw no crash' ($log -match 'check: new-crash-logs=0') $log
+            $null = Write-CrashLog (Join-Path $d 'crash') 'crash-2026-12-16T21-50-00-000Z-web-boot.log' 0 @('Error: late boot failure')
+            if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch {} }
+            $code = $p.ExitCode
+            $log = Get-WatchdogLog $d
+            Assert 'w1 exit 1' ($code -eq 1) ('exit=' + $code + ' log=' + $log)
+            Assert 'w1 detected crash during window wait' ($log -match 'appeared during startup wait') $log
+            Assert 'w1 did not certify last-good' (-not (Test-Path -LiteralPath (Join-Path $d 'snap\last-good'))) ''
+            Assert 'w1 did not log healthy end' ($log -notmatch '=== watchdog end \(healthy\) ===') $log
+        } finally {
+            Stop-FreshProcess $ping
+        }
+    }
+
+    'w2-total-failure-cap' = {
+        $d = New-Case 'w2-total-failure-cap'
+        $state = '{"fingerprint":"some earlier different error","count":1,"total":1,"at":"2026-12-16T00:00:00"}'
+        Set-Content -LiteralPath (Join-Path $d 'snap\fail-streak.json') -Value $state -Encoding UTF8
+        $proc = New-FreshProcess 'testW2'
+        Start-Sleep -Seconds 2
+        $code = Invoke-Watchdog -Dir $d -Extra @{ SimulateCrash = $true }
+        $log = Get-WatchdogLog $d
+        Assert 'w2 exit 3' ($code -eq 3) ('exit=' + $code)
+        Assert 'w2 stopped on changed fingerprint' ($log -match 'fingerprint changed') $log
+        Assert 'w2 did not roll back again' ((Count-Dirs (Join-Path $d 'snap') 'pre-rollback-*') -eq 0) ''
+        $st = Get-Content -LiteralPath (Join-Path $d 'snap\fail-streak.json') -Raw | ConvertFrom-Json
+        Assert 'w2 persisted total=2' ([int]$st.total -eq 2) ('total=' + $st.total)
+        Stop-FreshProcess $proc
+    }
+
+    'w3-incomplete-snapshot-keeps-last-good' = {
+        $d = New-Case 'w3-incomplete-snapshot-keeps-last-good'
+        $good = Join-Path $d 'snap\last-good'
+        New-Item -ItemType Directory -Path $good -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $good 'package.json') -Value 'GOOD:old' -Encoding UTF8
+        Remove-Item -LiteralPath (Join-Path $d 'profile\compatibility.json') -Force
+        $proc = New-FreshProcess 'testW3'
+        Start-Sleep -Seconds 2
+        $code = Invoke-Watchdog -Dir $d
+        $log = Get-WatchdogLog $d
+        Assert 'w3 exit 0 (fail-open)' ($code -eq 0) ('exit=' + $code)
+        Assert 'w3 aborted incomplete snapshot' ($log -match 'snapshot incomplete \(5/6 files') $log
+        Assert 'w3 kept old last-good' ((Get-Content -LiteralPath (Join-Path $good 'package.json') -Raw) -match 'GOOD:old') ''
+        Stop-FreshProcess $proc
+    }
+
+    'w4-rollback-removes-extra-managed-file' = {
+        $d = New-Case 'w4-rollback-removes-extra-managed-file'
+        $good = Join-Path $d 'snap\last-good'
+        New-Item -ItemType Directory -Path $good -Force | Out-Null
+        foreach ($f in 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml', 'cordis.patch.yml') {
+            Set-Content -LiteralPath (Join-Path $good $f) -Value ('GOOD:' + $f) -Encoding UTF8
+        }
+        Set-Content -LiteralPath (Join-Path $d 'profile\keep-me.txt') -Value 'unmanaged' -Encoding UTF8
+        $proc = New-FreshProcess 'testW4'
+        Start-Sleep -Seconds 2
+        $code = Invoke-Watchdog -Dir $d -Extra @{ SimulateCrash = $true }
+        Assert 'w4 exit 1' ($code -eq 1) ('exit=' + $code)
+        Assert 'w4 removed managed file missing from snapshot' (-not (Test-Path -LiteralPath (Join-Path $d 'profile\compatibility.json'))) ''
+        Assert 'w4 restored managed files' ((Get-Content -LiteralPath (Join-Path $d 'profile\package.json') -Raw) -match 'GOOD:package.json') ''
+        Assert 'w4 kept unmanaged file' (Test-Path -LiteralPath (Join-Path $d 'profile\keep-me.txt')) ''
+        Stop-FreshProcess $proc
+    }
+
+    'w5-fingerprint-ignores-meta-lines' = {
+        $d = New-Case 'w5-fingerprint-ignores-meta-lines'
+        $proc = New-FreshProcess 'testW5'
+        Start-Sleep -Seconds 2
+        $null = Write-CrashLog (Join-Path $d 'crash') 'crash-2026-12-16T21-55-00-000Z-web-boot.log' 0 @(
+            '--- error ---',
+            'time: 2026-12-16T21:55:00Z',
+            'source: main',
+            'DesktopHostFatalError: boom at boot',
+            'exit code: 1'
+        )
+        $code = Invoke-Watchdog -Dir $d
+        $log = Get-WatchdogLog $d
+        Assert 'w5 exit 1' ($code -eq 1) ('exit=' + $code)
+        Assert 'w5 fingerprint is the Error line' ($log -match 'fingerprint: DesktopHostFatalError: boom at boot') $log
+        Stop-FreshProcess $proc
     }
     'g-old-logs-healthy' = {
         $d = New-Case 'g-old-logs-healthy'

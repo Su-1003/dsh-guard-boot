@@ -14,7 +14,7 @@
   <img alt="build step" src="https://img.shields.io/badge/build%20step-none-8b949e?style=flat-square">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square">
   <img alt="powershell" src="https://img.shields.io/badge/powershell-5.1%2B-5391FE?style=flat-square">
-  <img alt="tested on" src="https://img.shields.io/badge/tested%20on-DSH%200.2.1--rc.3-1f6feb?style=flat-square">
+  <img alt="tested on" src="https://img.shields.io/badge/tested%20on-DSH%200.3.0--rc.3-1f6feb?style=flat-square">
 </p>
 
 <p><sub><b>简体中文</b> · <a href="#english">English</a></sub></p>
@@ -46,7 +46,7 @@ cd dsh-guard-boot
 
 | 场景 | 看门狗看到什么 | 它做什么 |
 |---|---|---|
-| 正常启动 | 20 秒内没有新的 `crash-*.log` | 把当前 6 个配置存成 `last-good`，安静退出 |
+| 正常启动 | 20 秒判定时和等窗口期间都没有新的 `crash-*.log` | 把当前 6 个配置存成 `last-good`，安静退出 |
 | 启动被配置/插件拖垮 | 出现新的 `crash-*.log` | 杀进程 → 回滚 6 个文件 → 重新拉起 → 弹窗告知 |
 | 连快照都写不出来 | 快照得到 0 个文件 | 记一行日志就退出，**不碰你的任何文件**（fail-open） |
 | 进程根本没起来 | 进程数为 0 | **不刷新 `last-good`**，防止坏配置被认证成好配置 |
@@ -56,7 +56,7 @@ cd dsh-guard-boot
 
 ## 快照与回滚点
 
-每次从图标启动都先拍一份 `pre-boot-<时间戳>`（保留最近 5 份，旧的自动删）；20 秒内没崩、且窗口真的出现，再把当前配置刷成 `last-good`。
+每次从图标启动都先拍一份 `pre-boot-<时间戳>`（保留最近 5 份，旧的自动删）；20 秒内没崩、等窗口期间也没有晚到的崩溃日志、且窗口真的出现，才把当前配置刷成 `last-good`。刷新时先复制到临时目录并核对 6 个文件齐全，再整目录替换；中途失败会保留旧 `last-good`。如果 profile 缺少任一受管文件，这次启动直接放弃，不会拿残缺快照覆盖旧份。
 回滚时另存的 `pre-rollback-<时间戳>` 与 `restore.ps1` 留下的 `pre-restore-<时间戳>` 都保留最近 10 份；`logs\` 里超过 90 天的 `watchdog-*.log` 也会自动清掉。
 
 回滚**不按时间挑**，用的永远是 `last-good` —— 也就是「**上一次启动成功的配置**」。这点很关键：失败的那次启动不会刷新它（进程数为 0 时更是直接跳过），所以回滚点不会退化成那份坏配置。
@@ -83,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 找不到 exe 时显式指定：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ExePath "D:\apps\DeepSeek Harness\DeepSeek Harness.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ExePath "<安装目录>\DeepSeek Harness\DeepSeek Harness.exe"
 ```
 
 之后日常用桌面上的 **DSH（守护启动）** 图标启动；原来的 `DeepSeek Harness` 图标保持不动，随时可以回退。
@@ -93,7 +93,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ExePath "D:\a
 ## 配置（`config.ini`）
 
 ```ini
-ExePath=E:\path\to\DeepSeek Harness.exe
+ExePath=<安装目录>\DeepSeek Harness.exe
 ProfileName=desktop
 WaitSeconds=20
 ```
@@ -108,7 +108,7 @@ WaitSeconds=20
 | `start-dsh.vbs` | 双击入口。先跑 cookie 体检，再起 exe，最后隐藏起看门狗 |
 | `watchdog.ps1` | 快照、判定、回滚 |
 | `preflight.ps1` | 启动前的 cookie 体检（只在 exe 起来之前读得到那个库） |
-| `test.ps1` | 回归测试：25 组用例、88 条断言，跑一遍约 1 分钟 |
+| `test.ps1` | 回归测试：34 组用例、131 条断言，跑一遍约 1.5 分钟 |
 | `restore.ps1` | 手动把某一份快照恢复到 profile（`last-good` / 任意 `pre-boot-*` / 绝对路径） |
 | `config.ini` | 由 install.ps1 生成，可手改 |
 | `assets/logo.ico` | 快捷方式图标（install.ps1 优先用它） |
@@ -143,9 +143,9 @@ startup: 12 s (window visible)
 |---|---|---|
 | `Web authentication failed` | **不回滚、也不重启**，只弹窗给清 cookie 的步骤 —— 坏的是登录状态，回滚只会把好配置换掉 | 2 |
 | 其它错误（或读不出错误文本） | 备份当前 profile → 回滚 `last-good` → 经 `start-dsh.vbs` 重启，新实例同样带守护 | 1 |
-| 同一个错误连续第 2 次 | **停手**：已经回滚过一次还这样，再来一次也不会好，把原因交给人 | 3 |
+| 连续第 2 次启动失败（同一个错误或错误内容变化） | **停手**：已经回滚过一次还这样，再来一次也不会好，把原因交给人 | 3 |
 
-「同一个错误」用崩溃日志里第一行 Error 文本做指纹（记在 `fail-streak.json`），**只有真正认证成功的那一次**才清零 —— 窗口没出现、进程没起来这类「没跑通」不算。
+「同一个错误」用崩溃日志里第一行 Error 文本做指纹；`fail-streak.json` 同时记录同指纹连续次数（`count`）和连续失败启动总次数（`total`）。即使每次错误文案都变，总次数到了上限也会停手。只有真正认证成功的那一次才把两者清零 —— 窗口没出现、进程没起来这类「没跑通」不算。
 回滚之前，当前那份配置会先另存为 `pre-rollback-<时间戳>\` —— 万一 `last-good` 才是过时的，还有东西可查。
 
 ### 卡死型故障（有进程、没窗口）
@@ -174,12 +174,14 @@ startup: 12 s (window visible)
 - 超过 `-WarnCount`（默认 15）→ 提示，不动手；**每天最多提示一次，或条数比上次提示时多涨 10 条以上**（`logs\preflight-state.json` 记着上次的日期与条数）
 - 超过 `-CleanCount`（默认 30）→ 弹确认框，点「是」才先备份 `Cookies.bak-<时间戳>` 再清理
 
-它**从不自动清**（那会把人踢下线），也不会阻塞启动：任何异常都只是写一行日志。
+**一次性清理**（会话里说「清理」时用）：放一个 `logs\clean-request.json`，下次从快捷方式启动、exe 起来之前自动备份并删掉全部 `dsh-auth-*`；成功才消费请求（另写 `logs\clean-done-<时间戳>.json`），失败原样留着等下次启动。自动请求路径只写日志、不弹模态框，不会卡住启动；手动 `preflight.ps1 -Clean` 仍保留弹窗反馈（要求此刻没在跑 DSH）。**运行中清不了**：库被 Chromium 独占，连 `Copy-Item` 都报 `being used by another process`。
+
+除这一次性请求外，它**从不自动清**（那会把人踢下线）；一次性请求自动执行时不会弹框阻塞，异常也只写日志。超过阈值时的提示/确认框仍会按设计等待用户或超时。
 
 ## 边界（老实说）
 
 - **只救配置层**：插件/配置把启动弄坏这一类。exe 损坏、asar 被覆盖、磁盘满、端口被占 —— 回滚配置没用，但它会在日志里写清楚。
-- **只在那 20 秒窗口里看一次**：运行中闪退、用一半 OOM 崩溃，它不知道。
+- **只看启动判定期**（20 秒初查 + 等窗口期间复查）：运行中闪退、用一半 OOM 崩溃，它不知道。
 - **卡死只能提醒，不能自救**：进程活着窗口不出来时，它不会杀进程也不会回滚（分不清是卡死还是慢），只在连续第二次弹一次提示让你决定。
 - **只认崩溃日志**：如果某种失败模式不写 `crash-*.log`，它会误判为健康。日志写了、但里面没有可识别的错误文本时，指纹记成 `unknown failure`，仍然走回滚。
 - **只在从该快捷方式启动时生效**：从开始菜单或命令行启动 DSH 不会有保护。
@@ -191,13 +193,13 @@ startup: 12 s (window visible)
 不碰真 profile、不杀真进程：
 
 ```powershell
-$ps5 = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+$ps5 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 & $ps5 -NoProfile -ExecutionPolicy Bypass -File .\watchdog.ps1 `
-  -ProfileDir  D:\tmp\profile `
-  -SnapshotRoot D:\tmp\snaps `
-  -CrashLogDir D:\tmp\crashlog `
+  -ProfileDir  "$env:TEMP\guard-drill\profile" `
+  -SnapshotRoot "$env:TEMP\guard-drill\snaps" `
+  -CrashLogDir "$env:TEMP\guard-drill\crashlog" `
   -ProcessName nonexistent-xyz `
-  -WaitSeconds 1 -KeepProcesses -NoRelaunch -NoNotice -LogDir D:\tmp\logs `
+  -WaitSeconds 1 -KeepProcesses -NoRelaunch -NoNotice -LogDir "$env:TEMP\guard-drill\logs" `
   -SimulateCrash
 ```
 
@@ -208,15 +210,15 @@ $ps5 = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 改完 `watchdog.ps1` / `preflight.ps1` 先跑一遍，别靠肉眼：
 
 ```powershell
-$ps5 = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+$ps5 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 & $ps5 -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-- 25 组用例、88 条断言，全过退出码 `0`，有一条红就 `1`
-- **跑多久：约 1 分钟**（实测 57.7 秒）。原因不是代码慢，而是它要起真实进程、每个用例都要等窗口出现或等超时，跟单元测试不是一个量级 —— 所以别放在「随手跑一下」的循环里，改完 `watchdog.ps1` / `preflight.ps1` / `restore.ps1` 再跑
-- 覆盖：健康认证 / 无窗口卡死（含连续两次）/ 崩溃回滚 / 认证失败 / profile 缺失 fail-open / 修剪 / 历史日志不误判 / 新日志能识别 / 同名日志被重写 / 锁被占用 / 锁已过期 / 抢锁是原子的（`CreateNew`）/ 卡死计数不被健康路径误清 / **回滚前先释放锁**（含日志顺序断言）/ `restore.ps1` 的恢复、拒绝（DSH 在跑 / 看门狗持锁）、找不到、列表、`-Prune` / `preflight.ps1` 的计数、告警节流、涨到阈值再提醒、清理询问同样每日节流、超线后拒绝清理（`-NoPopup` 下不删任何文件）
+- 34 组用例、131 条断言，全过退出码 `0`，有一条红就 `1`
+- **跑多久：约 1.5 分钟**。原因不是代码慢，而是它要起真实进程、每个用例都要等窗口出现或等超时，跟单元测试不是一个量级 —— 所以别放在「随手跑一下」的循环里，改完 `watchdog.ps1` / `preflight.ps1` / `restore.ps1` 再跑
+- 覆盖：健康认证 / 无窗口卡死（含连续两次）/ 崩溃回滚 / 认证失败 / profile 缺失 fail-open / 修剪 / 历史日志不误判 / 新日志能识别 / 同名日志被重写 / 锁被占用 / 锁已过期 / 抢锁是原子的（`CreateNew`）/ 卡死计数不被健康路径误清 / **回滚前先释放锁**（含日志顺序断言）/ 等窗口期间晚到的崩溃日志不认证 / 连续失败总次数上限 / 不完整快照不覆盖旧 `last-good` / 回滚删除多余受管文件 / 错误指纹忽略元信息行 / `restore.ps1` 的恢复、拒绝（DSH 在跑 / 看门狗持锁）、找不到、列表、`-Prune` / `preflight.ps1` 的计数、告警节流、涨到阈值再提醒、清理询问同样每日节流、超线后拒绝清理（`-NoPopup` 下不删任何文件）/ 自动清理请求（真实 SQLite、降级重建、失败保留请求，且都不弹模态框阻塞）
 - 可选参数：`-Filter g` 只跑名字含 g 的用例，`-Keep` 保留沙箱供排查，`-AssumeNoWindow` 强制按「拿不到窗口」处理
-- **需要真窗口**：88 条里有 5 条（用例 a / g / n3）依赖「假进程能弹出真窗口」。在隐藏窗口的会话里跑（CI、受限终端、后台任务），这 5 条会标 `SKIP` 而不是 `FAIL` —— 那是环境不给窗口，不是守护逻辑坏了；结尾会打印 `skipped: N` 并提示去桌面 PowerShell 复验
+- **需要真窗口**：131 条里有 5 条（用例 a / g / n3）依赖「假进程能弹出真窗口」。在隐藏窗口的会话里跑（CI、受限终端、后台任务），这 5 条会标 `SKIP` 而不是 `FAIL` —— 那是环境不给窗口，不是守护逻辑坏了；结尾会打印 `skipped: N` 并提示去桌面 PowerShell 复验
 
 ## 卸载
 
@@ -237,7 +239,7 @@ $ps5 = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 A sidecar boot guard for **DeepSeek Harness (desktop, Windows)**. Double-clicking the launcher starts the app immediately and fires a hidden watchdog alongside it:
 
-- 20 s after launch, if no new `crash-*.log` appeared and the window actually showed up → snapshot the six profile config files as `last-good`, exit quietly.
+- 20 s after launch, and again after waiting for the window, if no new `crash-*.log` appeared and the window actually showed up → atomically snapshot the six profile config files as `last-good`, exit quietly.
 - if a new crash log appeared → kill the app, restore those files from `last-good`, relaunch, show a dialog.
 
 It deliberately lives **outside** DSH: no plugin, no profile entry, nothing loaded by boot. A guard that ships as a plugin dies together with the thing it guards — that is exactly how the incident that motivated this tool played out.

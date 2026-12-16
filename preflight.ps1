@@ -16,6 +16,8 @@ param(
     [int]$CleanCount    = 30,
     [switch]$Quiet,
     [switch]$NoPopup,
+    [switch]$Clean,
+    [string]$RequestFile = '',
     [string]$LogDir     = '',
     [int]$RemindGap     = 10,
     [string]$StateFile  = ''
@@ -31,6 +33,7 @@ if ([string]::IsNullOrWhiteSpace($CookieDir)) {
 }
 if ([string]::IsNullOrWhiteSpace($LogDir)) { $LogDir = Join-Path $ScriptDir 'logs' }
 if ([string]::IsNullOrWhiteSpace($StateFile)) { $StateFile = Join-Path $LogDir 'preflight-state.json' }
+if ([string]::IsNullOrWhiteSpace($RequestFile)) { $RequestFile = Join-Path $LogDir 'clean-request.json' }
 
 function Write-PLog {
     param([string]$msg)
@@ -112,6 +115,46 @@ db.close();
     return -1
 }
 
+# 备份 + 删除所有 dsh-auth-* 行；返回 ok / backup / removed / error。
+# removed = -1 表示退化成了「整份删 Cookies」。
+function Invoke-CookieClean {
+    param([string]$path)
+
+    $r = [pscustomobject]@{ ok = $false; backup = ''; removed = -1; error = '' }
+
+    $stamp  = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $backup = Join-Path (Split-Path -Parent $path) ('Cookies.bak-' + $stamp)
+    try {
+        Copy-Item -LiteralPath $path -Destination $backup -Force -ErrorAction Stop
+        $r.backup = $backup
+        Write-PLog ('backup -> ' + $backup)
+    } catch {
+        $r.error = 'backup failed: ' + $_.Exception.Message
+        Write-PLog ('backup FAILED: ' + $_.Exception.Message)
+        return $r
+    }
+
+    $removed = Remove-AuthCookies $path
+    if ($removed -ge 0) {
+        $r.ok = $true; $r.removed = $removed
+        Write-PLog ('cleaned ' + $removed + ' auth cookie(s)')
+        return $r
+    }
+
+    # 兜底：读不到 node:sqlite 时不能把活推回给用户。
+    # 已经备份过，直接整删 Cookies —— Chromium 下次启动会重建，代价是要重新登录。
+    Write-PLog 'clean failed (node not available or db refused) - falling back to deleting the whole file'
+    try {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        $r.ok = $true; $r.removed = -1
+        Write-PLog ('deleted whole cookie db (backup kept: ' + $backup + ')')
+        return $r
+    } catch {
+        $r.error = 'delete failed: ' + $_.Exception.Message
+        Write-PLog ('fallback delete FAILED: ' + $_.Exception.Message)
+        return $r
+    }
+}
 # 弹窗节流的小工具：同一个 state 文件同时服务「告警」与「清理询问」两条分支
 function Get-PromptState {
     param([string]$path)
@@ -163,6 +206,44 @@ try {
 
     Write-PLog ('file=' + $size + ' B  auth-cookies=' + $count + '  method=' + $how + '  warn>' + $WarnCount + ' clean>' + $CleanCount)
 
+    # 0) 一次性清理请求：logs\clean-request.json 存在，或带了 -Clean。
+    #    必须赶在 exe 起来之前做 —— 那一瞬间库还没被 Chromium 独占锁住。
+    #    成功才消费请求（另写 clean-done-<时间戳>.json），失败原样留着等下次启动。
+    $fromFile = Test-Path -LiteralPath $RequestFile
+    if ($Clean -or $fromFile) {
+        # 由 clean-request.json 触发的清理是在 start-dsh.vbs 的同步启动路径上跑的：
+        # 绝不能弹模态框卡住启动，结果只写日志（clean-done / clean FAILED）。
+        # 手动带 -Clean 调用时仍保留弹窗反馈。
+        $autoClean = $fromFile
+        Write-PLog ('clean requested (switch=' + [bool]$Clean + ', file=' + $fromFile + ')  count=' + $count)
+
+        $res = Invoke-CookieClean $cookies
+        if ($res.ok) {
+            $what = '整个 Cookies 文件已重建'
+            if ($res.removed -ge 0) { $what = ($res.removed.ToString() + ' 条 dsh-auth-* 已删除') }
+            $done = Join-Path $LogDir ('clean-done-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
+            try {
+                $j = @{ at = (Get-Date).ToString('o'); before = $count; removed = $res.removed; backup = $res.backup } | ConvertTo-Json -Compress
+                [System.IO.File]::WriteAllText($done, $j, (New-Object System.Text.UTF8Encoding($false)))
+            } catch {}
+            if ($fromFile) { Remove-Item -LiteralPath $RequestFile -Force -ErrorAction SilentlyContinue }
+            Write-PLog ('clean OK: ' + $what + '  backup=' + $res.backup)
+            if (-not $autoClean -and -not $Quiet -and -not $NoPopup) {
+                Show-Popup ("启动前清理完成：" + $what + "。`r`n`r`n原库备份在：`r`n" + $res.backup) 64 20 | Out-Null
+            }
+            exit 0
+        }
+
+        if ($fromFile) {
+            Write-PLog ('clean FAILED, request kept for next boot: ' + $res.error)
+        } else {
+            Write-PLog ('clean FAILED: ' + $res.error)
+        }
+        if (-not $autoClean -and -not $Quiet -and -not $NoPopup) {
+            Show-Popup ("启动前清理没有成功：" + $res.error) 16 20 | Out-Null
+        }
+        exit 0
+    }
     if ($count -le $WarnCount) { exit 0 }
 
     if ($count -gt $CleanCount -and -not $Quiet) {
@@ -177,33 +258,16 @@ try {
                               "现在备份并清理到只剩登录凭证吗？`r`n（会先复制一份 Cookies.bak-时间戳，失败可还原）") 52 60
         Save-PromptState $StateFile $count
         if ($answer -eq 6) {
-            $stamp  = Get-Date -Format 'yyyyMMdd-HHmmss'
-            $backup = Join-Path $CookieDir ('Cookies.bak-' + $stamp)
-            try {
-                Copy-Item -LiteralPath $cookies -Destination $backup -Force -ErrorAction Stop
-                Write-PLog ('backup -> ' + $backup)
-            } catch {
-                Write-PLog ('backup FAILED: ' + $_.Exception.Message)
-                Show-Popup ("备份失败，没有清理：" + $_.Exception.Message) 16 30 | Out-Null
-                exit 0
-            }
-
-            $removed = Remove-AuthCookies $cookies
-            if ($removed -ge 0) {
-                Write-PLog ('cleaned ' + $removed + ' auth cookie(s)')
-            } else {
-                # 兜底：读不到 node:sqlite 时不能把活推回给用户。
-                # 已经备份过，直接整删 Cookies —— Chromium 下次启动会重建，代价是要重新登录。
-                Write-PLog 'clean failed (node not available or db refused) - falling back to deleting the whole file'
-                try {
-                    Remove-Item -LiteralPath $cookies -Force -ErrorAction Stop
-                    Write-PLog ('deleted whole cookie db (backup kept: ' + $backup + ')')
+            # 与自动清理共用同一套备份、删除与兜底逻辑
+            $res = Invoke-CookieClean $cookies
+            if ($res.ok) {
+                if ($res.removed -lt 0) {
                     Show-Popup ("清理没有成功（读不到 node:sqlite），已经把整个 Cookies 文件删掉。`r`n`r`n" +
-                                "原文件备份在：`r`n" + $backup + "`r`n`r`nDSH 启动后会重建 cookie，需要重新登录一次。") 64 45 | Out-Null
-                } catch {
-                    Write-PLog ('fallback delete FAILED: ' + $_.Exception.Message)
-                    Show-Popup ("清理没有成功，删除文件也失败了：" + $_.Exception.Message + "`r`n`r`n请手动删除这个文件后再启动：`r`n" + $cookies) 16 60 | Out-Null
+                                "原文件备份在：`r`n" + $res.backup + "`r`n`r`nDSH 启动后会重建 cookie，需要重新登录一次。") 64 45 | Out-Null
                 }
+            } else {
+                Write-PLog ('clean FAILED: ' + $res.error)
+                Show-Popup ("清理没有成功：" + $res.error + "`r`n`r`n没有删除任何东西，请重试。") 16 30 | Out-Null
             }
         } else {
             Write-PLog ('user declined cleaning (' + $answer + ')')

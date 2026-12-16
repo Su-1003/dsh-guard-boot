@@ -62,9 +62,9 @@ function Find-DshExe {
 
     # 1) 卸载表里的 InstallLocation / DisplayIcon
     $roots = @(
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',  # PRIVACY-SKIP
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',  # PRIVACY-SKIP
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'  # PRIVACY-SKIP
     )
     foreach ($r in $roots) {
         if (-not (Test-Path $r)) { continue }
@@ -251,6 +251,87 @@ function Show-Notice {
     } catch {}
 }
 
+# 从崩溃日志正文里挑一条「能代表本次失败」的错误行。
+# 旧实现直接 -match 'Error|failed|FAILED'（PS 的 -match 大小写不敏感、取第一条），
+# 于是先命中分隔线「--- error ---」，指纹成了那几个破折号 →
+# 之后任何失败都算「同一指纹」，第 2 次就撞上 StopAfterStreak 停手、不再自愈。
+function Get-CrashErrorLine {
+    param([string[]]$Body)
+    # 先剔掉两类「不承载病因」的行：
+    #   1) "--- error ---" / "--- host diagnostic ... ---" 这类分隔标题
+    #   2) "time: / source: / phase: / app: …" 元信息头 —— 几乎每份日志都有，
+    #      拿它当指纹会和所有别的失败撞车
+    $body2 = @($Body | Where-Object {
+        ($_ -notmatch '^\s*-{2,}.*-{2,}\s*$') -and
+        ($_ -notmatch '^\s*(time|source|phase|app|platform|electron|node|locale|shell pid|profile|profileDir|webServer|boot|stack|diagnostics|exit code|cause)\s*:')
+    })
+    # 1) 带类名的错误行：DesktopHostFatalError: / CordisError: / TypeError: …
+    $hit = @($body2 | Where-Object { $_ -match '^\s*[A-Za-z_$][\w$.]*Error\s*:\s*\S' }) | Select-Object -First 1
+    if ($hit) { return $hit }
+    # 1b) 无类名的 Error: / Exception:
+    $hit = @($body2 | Where-Object { $_ -match '^\s*(Error|Exception)\s*:\s*\S' }) | Select-Object -First 1
+    if ($hit) { return $hit }
+    # 2) 泛化兜底：大小写敏感地找 Error/failed（分隔标题已在上面剔除）
+    $hit = @($body2 | Where-Object { $_ -cmatch 'Error|failed|FAILED' }) | Select-Object -First 1
+    if ($hit) { return $hit }
+    # 3) 模拟故障写法（-SimulateCrash / -SimulateAuthFail 产生）
+    $hit = @($body2 | Where-Object { $_ -match 'SIMULATED|web boot:' }) | Select-Object -First 1
+    if ($hit) { return $hit }
+    # 4) 最后兜底：第一条非空正文；真没有就返回 $null，让调用方记 unknown failure
+    return (@($body2 | Where-Object { $_.Trim() -ne '' }) | Select-Object -First 1)
+}
+
+# 只数本次启动之后新起的同名进程（旧实例不算）。
+function Get-FreshProcessCount {
+    param([string]$Name, [datetime]$Since)
+    $n = 0
+    foreach ($p in @(Get-Process -Name $Name -ErrorAction SilentlyContinue)) {
+        try { if ($p.StartTime -ge $Since) { $n++ } } catch { $n++ }
+    }
+    return $n
+}
+
+# 按同一套规则取新的崩溃日志：名字不在基线里，或修改时间晚于本次启动的容差线。
+function Get-NewCrashLogs {
+    param([string]$Dir, [hashtable]$Baseline, [datetime]$Since)
+    if (-not (Test-Path -LiteralPath $Dir)) { return @() }
+    return @(Get-ChildItem -LiteralPath $Dir -Filter 'crash-*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { (-not $Baseline.ContainsKey($_.Name)) -or ($_.LastWriteTime -gt $Since) })
+}
+
+# 先复制到临时目录并核对齐全，再用目录改名替换 last-good；失败时保留旧的那份。
+function Publish-LastGood {
+    param([string]$Src, [string]$GoodDir, [string]$SnapshotRoot)
+    $suffix = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+    $newDir = Join-Path $SnapshotRoot ('last-good.new-' + $suffix)
+    $oldDir = Join-Path $SnapshotRoot ('last-good.old-' + $suffix)
+    $movedOld = $false
+    try {
+        Copy-ConfigSnapshot -src $Src -dst $newDir
+        $count = @(Get-ChildItem -LiteralPath $newDir -File -ErrorAction SilentlyContinue).Count
+        if ($count -ne $SnapFiles.Count) {
+            throw ('new last-good incomplete: ' + $count + '/' + $SnapFiles.Count + ' files')
+        }
+        if (Test-Path -LiteralPath $GoodDir) {
+            [System.IO.Directory]::Move($GoodDir, $oldDir)
+            $movedOld = $true
+        }
+        [System.IO.Directory]::Move($newDir, $GoodDir)
+        if ($movedOld) {
+            Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        return $count
+    } catch {
+        if ($movedOld -and -not (Test-Path -LiteralPath $GoodDir) -and (Test-Path -LiteralPath $oldDir)) {
+            try { [System.IO.Directory]::Move($oldDir, $GoodDir) } catch {}
+        }
+        if (Test-Path -LiteralPath $newDir) {
+            Remove-Item -LiteralPath $newDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 try {
     $started = Get-Date
     if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Force -Path $LogDir | Out-Null }
@@ -321,9 +402,9 @@ try {
     $snapCount = @(Get-ChildItem -LiteralPath $preDir -File -ErrorAction SilentlyContinue).Count
     Write-Log ('snapshot: ' + $preDir + ' -> ' + $snapCount + ' files')
 
-    # 快照不完整 = profile 路径不对或文件读不到：直接放弃，绝不拿空快照去覆盖 last-good
-    if (-not (Test-Path $ProfileDir) -or $snapCount -lt 3) {
-        Write-Log 'ABORT: profile missing or snapshot incomplete (fail-open, nothing changed)'
+    # 快照不完整 = profile 路径不对或受管文件缺失：直接放弃，绝不拿残缺快照去覆盖 last-good
+    if (-not (Test-Path $ProfileDir) -or $snapCount -ne $SnapFiles.Count) {
+        Write-Log ('ABORT: profile missing or snapshot incomplete (' + $snapCount + '/' + $SnapFiles.Count + ' files; fail-open, nothing changed)')
         exit 0
     }
 
@@ -348,7 +429,7 @@ try {
             'platform     : win32 x64',
             'locale       : zh-CN',
             'profile      : desktop',
-            'profileDir   : C:\Users\user\.dsh\profiles\desktop',
+            'profileDir   : %USERPROFILE%\.dsh\profiles\desktop',
             'webServer    : 127.0.0.1 (ephemeral)',
             'boot         : 1 entry pending',
             '',
@@ -372,19 +453,12 @@ try {
     # 这个赋值原先写在过滤之后，$crashSince 在过滤时还是 $null；
     # 而 [datetime] -gt $null 恒为 True，会让每一份历史崩溃日志都算「新的」。
     $crashSince = $started.AddSeconds(-$GraceSeconds)
-    $newLogs = @()
-    if (Test-Path $CrashLogDir) {
-        $newLogs = @(Get-ChildItem -LiteralPath $CrashLogDir -Filter 'crash-*.log' -File -ErrorAction SilentlyContinue |
-            Where-Object { (-not $baseline.ContainsKey($_.Name)) -or ($_.LastWriteTime -gt $crashSince) })
-    }
+    $newLogs = @(Get-NewCrashLogs -Dir $CrashLogDir -Baseline $baseline -Since $crashSince)
     # 只认「本次启动」新出现的进程：重复双击图标时那个一直在跑的旧实例不算数，
     # 否则一份根本没启动过的配置会被认证成 last-good。按开始时间判定，
     # 避开 start-dsh.vbs「先起 exe、再起看门狗」的先后抢跑。
     $freshAt = $started.AddSeconds(-$GraceSeconds)
-    $procAlive = 0
-    foreach ($p in @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)) {
-        try { if ($p.StartTime -ge $freshAt) { $procAlive++ } } catch { $procAlive++ }
-    }
+    $procAlive = Get-FreshProcessCount -Name $ProcessName -Since $freshAt
     Write-Log ('check: new-crash-logs=' + $newLogs.Count + '  fresh-processes=' + $procAlive + ' (started within ' + $GraceSeconds + 's of launch)')
 
     if ($newLogs.Count -eq 0) {
@@ -412,48 +486,56 @@ try {
             Write-Log 'startup: n/a (no fresh instance from this launch)'
         }
 
-        $goodDir = Join-Path $SnapshotRoot 'last-good'
-        if ($procAlive -gt 0 -and $windowSeen) {
-            if (Test-Path $goodDir) { Remove-Item -LiteralPath $goodDir -Recurse -Force -ErrorAction SilentlyContinue }
-            Copy-ConfigSnapshot -src $preDir -dst $goodDir
-            Write-Log ('OK: refreshed last-good -> ' + $goodDir)
-            # 只有「真的认证成功」才算这一轮跑通，才清两种失败计数。
-            # 原先放在健康分支末尾，导致「有进程没窗口」这种卡死也把计数清掉、而且一声不响。
-            if (Test-Path -LiteralPath $StateFile) {
-                Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
-                Write-Log 'reset: fail-streak cleared'
-            }
-            if (Test-Path -LiteralPath $HangFile) {
-                Remove-Item -LiteralPath $HangFile -Force -ErrorAction SilentlyContinue
-                Write-Log 'reset: hang-streak cleared'
-            }
-
-        } elseif ($procAlive -gt 0) {
-            Write-Log 'SKIP: window never appeared - not certifying this config as last-good'
-            # 卡死型故障：进程在、窗口一直不出来、也没有崩溃日志。以前这里完全静默，
-            # 现在单独计数，连续两次才提醒一次（也可能只是启动慢，文案里说明）。
-            $hang = 0
-            if (Test-Path -LiteralPath $HangFile) {
-                try {
-                    $h = Get-Content -LiteralPath $HangFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-                    if ($h.count) { $hang = [int]$h.count }
-                } catch {}
-            }
-            $hang++
-            $hangJson = '{"count":' + $hang + ',"at":"' + (Get-Date -Format 's') + '"}'
-            [System.IO.File]::WriteAllText($HangFile, $hangJson, (New-Object System.Text.UTF8Encoding($false)))
-            Write-Log ('HANG: no window again (streak ' + $hang + ')')
-            if ($hang -ge 2 -and -not $NoNotice) {
-                Show-Notice ("DSH 已经连续 " + $hang + " 次「进程起来了、但窗口一直没出现」。`r`n`r`n可能是真卡死，也可能只是启动很慢（超过 " + $StartupWatchSeconds + " 秒还没出窗口）。`r`n`r`n建议：先再等一会儿看窗口会不会出来；始终不出来就完全退出 DSH 再启动一次。`r`n`r`n日志: " + $logFile) 48 60
-            }
+        # 窗口等待可能长达 StartupWatchSeconds：期间新写出的崩溃日志也要算数，
+        # 并重新确认进程还活着，不能拿 20 秒前的旧判断去认证 last-good。
+        $lateLogs = @(Get-NewCrashLogs -Dir $CrashLogDir -Baseline $baseline -Since $crashSince)
+        $procAlive = Get-FreshProcessCount -Name $ProcessName -Since $freshAt
+        if ($lateLogs.Count -gt 0) {
+            $newLogs = $lateLogs
+            Write-Log ('FAIL: ' + $lateLogs.Count + ' crash log(s) appeared during startup wait - ' + (($lateLogs | ForEach-Object { $_.Name }) -join ', '))
         } else {
-            Write-Log ('SKIP: no fresh process named "' + $ProcessName + '" - not certifying this config as last-good')
-        }
+            $goodDir = Join-Path $SnapshotRoot 'last-good'
+            if ($procAlive -gt 0 -and $windowSeen) {
+                $published = Publish-LastGood -Src $preDir -GoodDir $goodDir -SnapshotRoot $SnapshotRoot
+                Write-Log ('OK: refreshed last-good -> ' + $goodDir + ' (' + $published + ' files)')
+                # 只有「真的认证成功」才算这一轮跑通，才清两种失败计数。
+                # 原先放在健康分支末尾，导致「有进程没窗口」这种卡死也把计数清掉、而且一声不响。
+                if (Test-Path -LiteralPath $StateFile) {
+                    Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+                    Write-Log 'reset: fail-streak cleared'
+                }
+                if (Test-Path -LiteralPath $HangFile) {
+                    Remove-Item -LiteralPath $HangFile -Force -ErrorAction SilentlyContinue
+                    Write-Log 'reset: hang-streak cleared'
+                }
 
-        # 不管这次健康与否都修剪，否则连续失败会让 pre-boot 无限堆积
-        Prune-OldSnapshots
-        Write-Log '=== watchdog end (healthy) ==='
-        exit 0
+            } elseif ($procAlive -gt 0) {
+                Write-Log 'SKIP: window never appeared - not certifying this config as last-good'
+                # 卡死型故障：进程在、窗口一直不出来、也没有崩溃日志。以前这里完全静默，
+                # 现在单独计数，连续两次才提醒一次（也可能只是启动慢，文案里说明）。
+                $hang = 0
+                if (Test-Path -LiteralPath $HangFile) {
+                    try {
+                        $h = Get-Content -LiteralPath $HangFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                        if ($h.count) { $hang = [int]$h.count }
+                    } catch {}
+                }
+                $hang++
+                $hangJson = '{"count":' + $hang + ',"at":"' + (Get-Date -Format 's') + '"}'
+                [System.IO.File]::WriteAllText($HangFile, $hangJson, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Log ('HANG: no window again (streak ' + $hang + ')')
+                if ($hang -ge 2 -and -not $NoNotice) {
+                    Show-Notice ("DSH 已经连续 " + $hang + " 次「进程起来了、但窗口一直没出现」。`r`n`r`n可能是真卡死，也可能只是启动很慢（超过 " + $StartupWatchSeconds + " 秒还没出窗口）。`r`n`r`n建议：先再等一会儿看窗口会不会出来；始终不出来就完全退出 DSH 再启动一次。`r`n`r`n日志: " + $logFile) 48 60
+                }
+            } else {
+                Write-Log ('SKIP: no fresh process named "' + $ProcessName + '" - not certifying this config as last-good')
+            }
+
+            # 不管这次健康与否都修剪，否则连续失败会让 pre-boot 无限堆积
+            Prune-OldSnapshots
+            Write-Log '=== watchdog end (healthy) ==='
+            exit 0
+        }
     }
 
     # ---- 5. 失败：先读全文判断病因，再决定要不要回滚 ----
@@ -462,37 +544,19 @@ try {
     $fingerprint = ''
     foreach ($l in $newLogs) {
         $body = @(Get-Content -LiteralPath $l.FullName -TotalCount 60 -ErrorAction SilentlyContinue)
-        $errLine = @($body | Where-Object { $_ -match '^\s*(Error|TypeError|RangeError|ReferenceError|SyntaxError):' }) | Select-Object -First 1
-        if (-not $errLine) {
-            $errLine = @($body | Where-Object { $_ -match 'Error|failed|FAILED' }) | Select-Object -First 1
-        }
-        if (-not $errLine) {
-            $errLine = @($body | Where-Object { $_ -match 'SIMULATED|web boot:' }) | Select-Object -First 1
-        }
-        if (-not $errLine) {
-            $errLine = @($body | Where-Object { $_.Trim() -ne '' }) | Select-Object -First 1
-        }
+        # 0 字节的日志（这次 web-boot.log 就是空的）不参与指纹：它没有内容可指纹，
+        # 拿它当指纹会让下一次任何失败都被判成「同一指纹」。
+        $errLine = $null
+        if ($l.Length -gt 0 -and $body.Count -gt 0) { $errLine = Get-CrashErrorLine -Body $body }
         if ($errLine -and ($errLine -match 'Web authentication failed')) { $authFail = $true }
-        if ((-not $fingerprint) -and $errLine) { $fingerprint = ($errLine.Trim() -replace '\s+', ' ') }
+        if ((-not $fingerprint) -and $errLine) {
+            $fingerprint = ($errLine.Trim() -replace '\s+', ' ')
+            if ($fingerprint.Length -gt 200) { $fingerprint = $fingerprint.Substring(0, 200) }
+        }
         Write-Log ('  ' + $l.Name + ' -> ' + ((($body | Select-Object -First 14) -join ' | ') -replace '\s+', ' '))
     }
     if (-not $fingerprint) { $fingerprint = 'unknown failure (' + $newLogs.Count + ' log(s), no Error line)' }
     Write-Log ('fingerprint: ' + $fingerprint)
-
-    # 同一指纹连续第几次？（健康启动会把计数清掉）
-    $streak = 0
-    if (Test-Path -LiteralPath $StateFile) {
-        try {
-            $st = Get-Content -LiteralPath $StateFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-            if ($st -and ($st.fingerprint -eq $fingerprint)) { $streak = [int]$st.count }
-        } catch {}
-    }
-    $streak++
-    try {
-        $json = @{ fingerprint = $fingerprint; count = $streak; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress
-        [System.IO.File]::WriteAllText($StateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
-    } catch {}
-    Write-Log ('streak: ' + $streak + '  (stop at ' + $StopAfterStreak + ')')
 
     # 认证失败不是配置问题：回滚只会把好配置换掉，重启也只会再失败一次
     if ($authFail) {
@@ -509,13 +573,41 @@ try {
         exit 2
     }
 
-    # 同一个指纹已经回滚过一次还这样：再来一轮也救不回来，停下来把原因交给人
-    if ($streak -ge $StopAfterStreak) {
-        Write-Log ('STOP: same failure ' + $streak + ' times in a row - another rollback would not help')
+    # 同一指纹连续第几次 + 连续失败启动总次数（健康启动会把两者清掉）。
+    $streak = 0
+    $totalFailures = 0
+    if (Test-Path -LiteralPath $StateFile) {
+        try {
+            $st = Get-Content -LiteralPath $StateFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($st) {
+                $prevCount = 0
+                if ($st.count) { $prevCount = [int]$st.count }
+                if ($st.fingerprint -eq $fingerprint) { $streak = $prevCount }
+                if ($st.total) { $totalFailures = [int]$st.total } else { $totalFailures = $prevCount }
+            }
+        } catch {}
+    }
+    $streak++
+    $totalFailures++
+    try {
+        $json = @{ fingerprint = $fingerprint; count = $streak; total = $totalFailures; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($StateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+    Write-Log ('streak: ' + $streak + '  (total failed launches: ' + $totalFailures + ', stop at ' + $StopAfterStreak + ')')
+
+    # 同一指纹，或连续失败总次数已经到上限：再来一轮也救不回来，停下来把原因交给人
+    if ($streak -ge $StopAfterStreak -or $totalFailures -ge $StopAfterStreak) {
+        if ($streak -ge $StopAfterStreak) {
+            Write-Log ('STOP: same failure ' + $streak + ' times in a row - another rollback would not help')
+            $stopReason = ('连续 ' + $streak + ' 次以同样的方式启动失败')
+        } else {
+            Write-Log ('STOP: ' + $totalFailures + ' consecutive failed launches (fingerprint changed) - another rollback would not help')
+            $stopReason = ('连续 ' + $totalFailures + ' 次启动失败（错误内容发生了变化）')
+        }
         Release-Lock
         Write-Log 'released lock before notice'
         if (-not $NoNotice) {
-            Show-Notice ("DSH 连续 " + $streak + " 次以同样的方式启动失败：`r`n" + $fingerprint + "`r`n`r`n上次已经回滚过配置，仍然如此，所以这次不再回滚、也不再重启。`r`n`r`n看门狗日志: " + $logFile + "`r`n崩溃日志: " + $newLogs[0].Name) 48 0
+            Show-Notice ("DSH " + $stopReason + "：`r`n" + $fingerprint + "`r`n`r`n之前的尝试已经回滚过配置，仍然失败，所以这次不再回滚、也不再重启。`r`n`r`n看门狗日志: " + $logFile + "`r`n崩溃日志: " + $newLogs[0].Name) 48 0
         }
         Prune-OldSnapshots
         Write-Log '=== watchdog end (stopped after repeated failure) ==='
@@ -551,6 +643,18 @@ try {
 
     $n = Restore-ConfigSnapshot -src $restoreFrom -dst $ProfileDir
     Write-Log ('restored ' + $n + ' config file(s) from ' + $restoreFrom)
+    foreach ($f in $SnapFiles) {
+        $srcFile = Join-Path $restoreFrom $f
+        $dstFile = Join-Path $ProfileDir $f
+        if (-not (Test-Path -LiteralPath $srcFile) -and (Test-Path -LiteralPath $dstFile)) {
+            try {
+                Remove-Item -LiteralPath $dstFile -Force -ErrorAction Stop
+                Write-Log ('removed managed file not in snapshot: ' + $f)
+            } catch {
+                Write-Log ('WARN: could not remove managed file not in snapshot: ' + $f + ' (' + $_.Exception.Message + ')')
+            }
+        }
+    }
 
     # 必须重启前先放锁：新实例的看门狗看到这把握着旧 pid 的锁会直接 SKIP，
     # 等于「回滚重启出来的那个实例没有守护」。这个 bug 在 r3 到 b2 之间一直存在。
