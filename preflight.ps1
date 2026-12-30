@@ -8,7 +8,14 @@
 #   1. 条数 > WarnCount  → 提示一次（不动作）
 #   2. 条数 > CleanCount → 弹出「要不要现在备份并清理」的确认框，用户点「是」才动
 #
-# 用法：start-dsh.vbs 会在起 exe 前同步调用；也可以手动跑来查看当前条数。
+# 用法：start-dsh.vbs 原本在起 exe 前同步调用；也可以手动跑来查看当前条数。
+#
+# [已退役 · DSH 0.4.0-rc.1 起] 本脚本不再被 start-dsh.vbs 调用：
+#   桌面版认证改用主进程与 Host 之间内存里的凭据（cookie 名 dsh-desktop-session），
+#   不再向 Chromium 的 Cookies 库写 dsh-auth-*；旧 cookie 由主进程启动时自己清掉
+#   （removeLegacyHostCookies）。所以「dsh-auth-* 越攒越多导致 Web authentication failed」
+#   这条病根已不存在，数 dsh-auth-* 只会恒为 0、告警/清理永远不会触发。
+#   文件保留仅为兼容旧 profile 或 dsh web 浏览器 token 模式下的手动排查。
 
 param(
     [string]$CookieDir  = '',

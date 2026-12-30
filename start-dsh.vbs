@@ -33,12 +33,9 @@ End If
 
 ps = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden"
 
-' 0) preflight: count auth cookies BEFORE the app locks its cookie database.
-'    Hidden window and waits (True) - it takes a few hundred ms.
-'    Fail-open: a broken preflight never blocks the launch.
-If fso.FileExists(base & "\preflight.ps1") Then
-    sh.Run ps & " -File """ & base & "\preflight.ps1""", 0, True
-End If
+' 0) preflight is retired as of DSH 0.4.0: the desktop app now authenticates with an
+'    in-memory credential held between Electron main and its Host (dsh-desktop-session)
+'    and no longer writes dsh-auth-* cookies, so the old cookie check is not invoked.
 
 ' 1) start the app
 sh.Run """" & exe & """", 1, False

@@ -18,7 +18,6 @@ param(
     [int]$WaitSeconds     = -1,
     [int]$StartupWatchSeconds = 120,
     [switch]$SimulateCrash,
-    [switch]$SimulateAuthFail,
     [switch]$SimulateNoWindow,
     [int]$StopAfterStreak = 2,
     [switch]$NoRelaunch,
@@ -274,7 +273,7 @@ function Get-CrashErrorLine {
     # 2) 泛化兜底：大小写敏感地找 Error/failed（分隔标题已在上面剔除）
     $hit = @($body2 | Where-Object { $_ -cmatch 'Error|failed|FAILED' }) | Select-Object -First 1
     if ($hit) { return $hit }
-    # 3) 模拟故障写法（-SimulateCrash / -SimulateAuthFail 产生）
+    # 3) 模拟故障写法（-SimulateCrash 产生）
     $hit = @($body2 | Where-Object { $_ -match 'SIMULATED|web boot:' }) | Select-Object -First 1
     if ($hit) { return $hit }
     # 4) 最后兜底：第一条非空正文；真没有就返回 $null，让调用方记 unknown failure
@@ -418,35 +417,6 @@ try {
         Write-Log ('SimulateCrash: wrote ' + $fake)
     }
 
-    # 复刻真实认证失败日志的形状：20 行、Error 在第 12 行（守护旧版只看前 6 行，正好看不见）
-    if ($SimulateAuthFail) {
-        if (-not (Test-Path $CrashLogDir)) { New-Item -ItemType Directory -Force -Path $CrashLogDir | Out-Null }
-        $fake2 = Join-Path $CrashLogDir ('crash-' + (Get-Date -Format 'yyyy-MM-ddTHH-mm-ss-fffZ') + '-host.log')
-        $fakeBody = @(
-            'app          : @deepseek-ai/dsh-desktop 0.2.1-rc.3',
-            'electron     : 44.7.0',
-            'node         : 24.21.0',
-            'platform     : win32 x64',
-            'locale       : zh-CN',
-            'profile      : desktop',
-            'profileDir   : %USERPROFILE%\.dsh\profiles\desktop',
-            'webServer    : 127.0.0.1 (ephemeral)',
-            'boot         : 1 entry pending',
-            '',
-            'stack:',
-            'Error: desktop welcome: Web authentication failed',
-            '    at welcome (app/main.js:3312:19)',
-            '    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)',
-            '    at async App.whenReady (app/main.js:2077:5)',
-            '',
-            'web boot: 1 entry did not activate',
-            'diagnostics: see logs above',
-            'exit code: 1'
-        )
-        Set-Content -LiteralPath $fake2 -Value $fakeBody -Encoding UTF8
-        Write-Log ('SimulateAuthFail: wrote ' + $fake2)
-    }
-
     # ---- 4. 判定 ----
     # 崩溃日志的容差必须在下面的过滤里就用上：exe 比看门狗先起几百毫秒，
     # 日志时间戳可能早于 $started，只比 $started 会把「刚起就崩」的那一份漏掉。
@@ -538,9 +508,8 @@ try {
         }
     }
 
-    # ---- 5. 失败：先读全文判断病因，再决定要不要回滚 ----
+    # ---- 5. 失败：读全文取错误指纹，再回滚 ----
     Write-Log ('FAIL: ' + (($newLogs | ForEach-Object { $_.Name }) -join ', '))
-    $authFail = $false
     $fingerprint = ''
     foreach ($l in $newLogs) {
         $body = @(Get-Content -LiteralPath $l.FullName -TotalCount 60 -ErrorAction SilentlyContinue)
@@ -548,7 +517,6 @@ try {
         # 拿它当指纹会让下一次任何失败都被判成「同一指纹」。
         $errLine = $null
         if ($l.Length -gt 0 -and $body.Count -gt 0) { $errLine = Get-CrashErrorLine -Body $body }
-        if ($errLine -and ($errLine -match 'Web authentication failed')) { $authFail = $true }
         if ((-not $fingerprint) -and $errLine) {
             $fingerprint = ($errLine.Trim() -replace '\s+', ' ')
             if ($fingerprint.Length -gt 200) { $fingerprint = $fingerprint.Substring(0, 200) }
@@ -557,21 +525,6 @@ try {
     }
     if (-not $fingerprint) { $fingerprint = 'unknown failure (' + $newLogs.Count + ' log(s), no Error line)' }
     Write-Log ('fingerprint: ' + $fingerprint)
-
-    # 认证失败不是配置问题：回滚只会把好配置换掉，重启也只会再失败一次
-    if ($authFail) {
-        $cookieDir = Join-Path $env:APPDATA '@deepseek-ai\dsh-desktop\Network'
-        Write-Log 'AUTH-FAIL: "Web authentication failed" -> cookie store, not config. Nothing rolled back.'
-        # 弹窗要停到人点掉，所以先把锁放了，否则下次启动会被这把锁挡住
-        Release-Lock
-        Write-Log 'released lock before notice'
-        if (-not $NoNotice) {
-            Show-Notice ("DSH 启动失败：认证失败（Web authentication failed）。`r`n`r`n这不是配置问题，所以没有回滚、也没有重启。`r`n`r`n处理办法：`r`n1. 先完全退出 DSH`r`n2. 删除这个目录里的 Cookies 文件`r`n   " + $cookieDir + "`r`n   （只删 Cookies 这一个，重启会自动重建）`r`n3. 再从桌面图标启动`r`n`r`n日志: " + $logFile) 48 0
-        }
-        Prune-OldSnapshots
-        Write-Log '=== watchdog end (auth-fail, nothing rolled back) ==='
-        exit 2
-    }
 
     # 同一指纹连续第几次 + 连续失败启动总次数（健康启动会把两者清掉）。
     $streak = 0

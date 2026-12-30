@@ -347,16 +347,19 @@ $cases = [ordered]@{
         Stop-FreshProcess $proc
     }
 
-    'd-authfail' = {
-        $d = New-Case 'd-authfail'
+    # DSH 0.4.0 起桌面认证不再用 dsh-auth-* cookie，旧「认证失败不回滚」特判已删除；
+    # 即使日志里仍出现 Web authentication failed，也按普通失败回滚（退出码 1），不再有 exit 2。
+    'd-authfail-legacy-text' = {
+        $d = New-Case 'd-authfail-legacy-text'
         $proc = New-FreshProcess 'testD'
         Start-Sleep -Seconds 2
-        $code = Invoke-Watchdog -Dir $d -Extra @{ SimulateAuthFail = $true }
+        $null = Write-CrashLog (Join-Path $d 'crash') ('crash-' + (Get-Date -Format 'yyyy-MM-ddTHH-mm-ss-fffZ') + '-host.log') 0 @('Error: desktop welcome: Web authentication failed')
+        $code = Invoke-Watchdog -Dir $d
         $log = Get-WatchdogLog $d
-        Assert 'd exit 2' ($code -eq 2) ('exit=' + $code)
-        Assert 'd reported AUTH-FAIL' ($log -match 'AUTH-FAIL') ''
-        Assert 'd did not roll back' ((Count-Dirs (Join-Path $d 'snap') 'pre-rollback-*') -eq 0) ''
-        Assert 'd released lock before notice' ($log -match 'released lock before notice') ''
+        Assert 'd exit 1' ($code -eq 1) ('exit=' + $code)
+        Assert 'd no AUTH-FAIL branch' ($log -notmatch 'AUTH-FAIL') ''
+        Assert 'd restored 6 files' ($log -match 'restored 6 config file') ''
+        Assert 'd pre-rollback saved' ((Count-Dirs (Join-Path $d 'snap') 'pre-rollback-*') -ge 1) ''
         Stop-FreshProcess $proc
     }
 
@@ -663,12 +666,12 @@ $cases = [ordered]@{
         $null = Write-CrashLog (Join-Path $d 'crash') $name 1 @('old crash')
         $proc = New-FreshProcess 'testI'
         Start-Sleep -Seconds 2
-        $null = Write-CrashLog (Join-Path $d 'crash') $name 0 @('Error: desktop welcome: Web authentication failed')
+        $null = Write-CrashLog (Join-Path $d 'crash') $name 0 @('Error: web boot: 1 entry did not activate')
         $code = Invoke-Watchdog -Dir $d
         $log = Get-WatchdogLog $d
-        Assert 'i exit 2' ($code -eq 2) ('exit=' + $code)
+        Assert 'i exit 1' ($code -eq 1) ('exit=' + $code)
         Assert 'i caught the rewrite' ($log -match 'new-crash-logs=1') ''
-        Assert 'i reported AUTH-FAIL' ($log -match 'AUTH-FAIL') ''
+        Assert 'i rolled back' ($log -match 'restored 6 config file') ''
         Stop-FreshProcess $proc
     }
 

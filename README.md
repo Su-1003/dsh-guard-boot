@@ -14,7 +14,7 @@
   <img alt="build step" src="https://img.shields.io/badge/build%20step-none-8b949e?style=flat-square">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square">
   <img alt="powershell" src="https://img.shields.io/badge/powershell-5.1%2B-5391FE?style=flat-square">
-  <img alt="tested on" src="https://img.shields.io/badge/tested%20on-DSH%200.3.0--rc.3-1f6feb?style=flat-square">
+  <img alt="tested on" src="https://img.shields.io/badge/tested%20on-DSH%200.4.0--rc.1-1f6feb?style=flat-square">
 </p>
 
 <p><sub><b>简体中文</b> · <a href="#english">English</a></sub></p>
@@ -105,9 +105,9 @@ WaitSeconds=20
 | 文件 | 作用 |
 |---|---|
 | `install.ps1` | 一次性安装：找路径、写配置、预置 last-good（需 6 文件齐全）、建快捷方式 |
-| `start-dsh.vbs` | 双击入口。先跑 cookie 体检，再起 exe，最后隐藏起看门狗 |
+| `start-dsh.vbs` | 双击入口。先起 exe，最后隐藏起看门狗 |
 | `watchdog.ps1` | 快照、判定、回滚 |
-| `preflight.ps1` | 启动前的 cookie 体检（只在 exe 起来之前读得到那个库） |
+| `preflight.ps1` | **已退役（DSH 0.4.0+）**：旧版启动前的 `dsh-auth-*` cookie 体检；启动链不再调用，仅留作手动排查 |
 | `test.ps1` | 回归测试：34 组用例、131 条断言，跑一遍约 1.5 分钟 |
 | `restore.ps1` | 手动把某一份快照恢复到 profile（`last-good` / 任意 `pre-boot-*` / 绝对路径） |
 | `config.ini` | 由 install.ps1 生成，可手改 |
@@ -135,15 +135,16 @@ startup: 12 s (window visible)
 | `startup: n/a (no fresh instance from this launch)` | 这次没有新进程（重复双击、实例已在跑），没东西可量 |
 | `startup: not observed within 120 s (process alive, no window)` | 进程活着但窗口一直没出来 —— 卡在启动里了；**这份配置不会被认证成 `last-good`** |
 
-### 认得出哪些失败
+### 失败时怎么处理
 
-不是所有失败都该回滚配置。看门狗读崩溃日志的**全文**（最多 60 行），先判断病因：
+看门狗读崩溃日志的**全文**（最多 60 行），取第一行错误文本做指纹：
 
 | 崩溃日志里看到 | 它做什么 | 退出码 |
 |---|---|---|
-| `Web authentication failed` | **不回滚、也不重启**，只弹窗给清 cookie 的步骤 —— 坏的是登录状态，回滚只会把好配置换掉 | 2 |
-| 其它错误（或读不出错误文本） | 备份当前 profile → 回滚 `last-good` → 经 `start-dsh.vbs` 重启，新实例同样带守护 | 1 |
+| 新日志里有任何启动错误（或读不出错误文本） | 备份当前 profile → 回滚 `last-good` → 经 `start-dsh.vbs` 重启，新实例同样带守护 | 1 |
 | 连续第 2 次启动失败（同一个错误或错误内容变化） | **停手**：已经回滚过一次还这样，再来一次也不会好，把原因交给人 | 3 |
+
+> DSH 0.4.0 起桌面版认证改用主进程与 Host 之间内存里的凭据（`dsh-desktop-session`），不再往 Chromium 的 Cookies 库写 `dsh-auth-*`，旧 cookie 由主进程启动时自己清掉；原来的「`Web authentication failed` 不回滚、退出码 2、提示清 cookie」特判与启动前的 `preflight.ps1` cookie 体检已删除/停用。日志里即使出现该文案，现在也按普通失败回滚。
 
 「同一个错误」用崩溃日志里第一行 Error 文本做指纹；`fail-streak.json` 同时记录同指纹连续次数（`count`）和连续失败启动总次数（`total`）。即使每次错误文案都变，总次数到了上限也会停手。只有真正认证成功的那一次才把两者清零 —— 窗口没出现、进程没起来这类「没跑通」不算。
 回滚之前，当前那份配置会先另存为 `pre-rollback-<时间戳>\` —— 万一 `last-good` 才是过时的，还有东西可查。
@@ -165,18 +166,9 @@ startup: 12 s (window visible)
 - 锁只在进程名前缀是 `powershell` / `pwsh` 时才算数，避免 pid 被别的程序复用造成误判
 - `exit` 也会走 `finally` 释放锁（PS 5.1 实测）
 
-### 启动前的 cookie 体检
+### 启动前的 cookie 体检（已退役）
 
-`preflight.ps1` 由 `start-dsh.vbs` 在**起 exe 之前**同步调用 —— 那一瞬间 cookie 库还没被 Chromium 锁住，读得到；DSH 一跑起来就连 `FileShare.ReadWrite` 也打不开。
-
-- 数的是 `dsh-auth-*` 的条数（优先用 node 读 sqlite，**精确计数需要 Node 22+**；没有 node 就退回字节扫描，只判量级）
-- 需要清理时会先备份 `Cookies.bak-<时间戳>`；读不到 sqlite（没 node / 库拒绝）时**兜底整个删掉 `Cookies` 文件**，Chromium 下次启动会重建，代价只是重新登录一次
-- 超过 `-WarnCount`（默认 15）→ 提示，不动手；**每天最多提示一次，或条数比上次提示时多涨 10 条以上**（`logs\preflight-state.json` 记着上次的日期与条数）
-- 超过 `-CleanCount`（默认 30）→ 弹确认框，点「是」才先备份 `Cookies.bak-<时间戳>` 再清理
-
-**一次性清理**（会话里说「清理」时用）：放一个 `logs\clean-request.json`，下次从快捷方式启动、exe 起来之前自动备份并删掉全部 `dsh-auth-*`；成功才消费请求（另写 `logs\clean-done-<时间戳>.json`），失败原样留着等下次启动。自动请求路径只写日志、不弹模态框，不会卡住启动；手动 `preflight.ps1 -Clean` 仍保留弹窗反馈（要求此刻没在跑 DSH）。**运行中清不了**：库被 Chromium 独占，连 `Copy-Item` 都报 `being used by another process`。
-
-除这一次性请求外，它**从不自动清**（那会把人踢下线）；一次性请求自动执行时不会弹框阻塞，异常也只写日志。超过阈值时的提示/确认框仍会按设计等待用户或超时。
+旧版（DSH 0.3.x 及更早）的 `preflight.ps1` 会在 exe 起来前数 `dsh-auth-*` cookie。DSH 0.4.0 起桌面版不再写这类 cookie（改用主进程与 Host 之间内存里的 `dsh-desktop-session` 凭据，启动时还会主动清掉旧 cookie），所以 `start-dsh.vbs` 不再调用它、看门狗里对应的认证失败特判也已删除；`preflight.ps1` 文件仅为兼容/手动排查保留，不参与启动链，其自身逻辑仍由 `test.ps1` 单独覆盖。
 
 ## 边界（老实说）
 
@@ -186,7 +178,7 @@ startup: 12 s (window visible)
 - **只认崩溃日志**：如果某种失败模式不写 `crash-*.log`，它会误判为健康。日志写了、但里面没有可识别的错误文本时，指纹记成 `unknown failure`，仍然走回滚。
 - **只在从该快捷方式启动时生效**：从开始菜单或命令行启动 DSH 不会有保护。
 - **重复双击不会污染 last-good**：判定只认「启动后 15 秒内新出现的进程」，已经在跑的旧实例不算数，所以"其实没启动成功"的那次不会把配置认证成 good。
-- **认得出「认证失败」这种配置救不了的病**，见下一节 —— 它不会在同一个坑里无限回滚。
+- **不再有「认证失败不回滚」特判**：DSH 0.4.0 起旧 cookie 病根已除，所有启动失败统一按「回滚 → 连续两次停手」处理。
 
 ## 演练
 
@@ -203,11 +195,11 @@ $ps5 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
   -SimulateCrash
 ```
 
-`-SimulateCrash` 造一份假崩溃日志逼它走回滚分支，`-SimulateAuthFail` 造认证失败，`-SimulateNoWindow` 模拟「进程活着但窗口不出来」。
+`-SimulateCrash` 造一份假崩溃日志逼它走回滚分支，`-SimulateNoWindow` 模拟「进程活着但窗口不出来」。
 
 ## 测试
 
-改完 `watchdog.ps1` / `preflight.ps1` 先跑一遍，别靠肉眼：
+改完 `watchdog.ps1` 先跑一遍，别靠肉眼：
 
 ```powershell
 $ps5 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -216,7 +208,7 @@ $ps5 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 - 34 组用例、131 条断言，全过退出码 `0`，有一条红就 `1`
 - **跑多久：约 1.5 分钟**。原因不是代码慢，而是它要起真实进程、每个用例都要等窗口出现或等超时，跟单元测试不是一个量级 —— 所以别放在「随手跑一下」的循环里，改完 `watchdog.ps1` / `preflight.ps1` / `restore.ps1` 再跑
-- 覆盖：健康认证 / 无窗口卡死（含连续两次）/ 崩溃回滚 / 认证失败 / profile 缺失 fail-open / 修剪 / 历史日志不误判 / 新日志能识别 / 同名日志被重写 / 锁被占用 / 锁已过期 / 抢锁是原子的（`CreateNew`）/ 卡死计数不被健康路径误清 / **回滚前先释放锁**（含日志顺序断言）/ 等窗口期间晚到的崩溃日志不认证 / 连续失败总次数上限 / 不完整快照不覆盖旧 `last-good` / 回滚删除多余受管文件 / 错误指纹忽略元信息行 / `restore.ps1` 的恢复、拒绝（DSH 在跑 / 看门狗持锁）、找不到、列表、`-Prune` / `preflight.ps1` 的计数、告警节流、涨到阈值再提醒、清理询问同样每日节流、超线后拒绝清理（`-NoPopup` 下不删任何文件）/ 自动清理请求（真实 SQLite、降级重建、失败保留请求，且都不弹模态框阻塞）
+- 覆盖：健康认证 / 无窗口卡死（含连续两次）/ 崩溃回滚 / 旧认证文案走普通回滚 / profile 缺失 fail-open / 修剪 / 历史日志不误判 / 新日志能识别 / 同名日志被重写 / 锁被占用 / 锁已过期 / 抢锁是原子的（`CreateNew`）/ 卡死计数不被健康路径误清 / **回滚前先释放锁**（含日志顺序断言）/ 等窗口期间晚到的崩溃日志不认证 / 连续失败总次数上限 / 不完整快照不覆盖旧 `last-good` / 回滚删除多余受管文件 / 错误指纹忽略元信息行 / `restore.ps1` 的恢复、拒绝（DSH 在跑 / 看门狗持锁）、找不到、列表、`-Prune` / `preflight.ps1` 的计数、告警节流、涨到阈值再提醒、清理询问同样每日节流、超线后拒绝清理（`-NoPopup` 下不删任何文件）/ 自动清理请求（真实 SQLite、降级重建、失败保留请求，且都不弹模态框阻塞）
 - 可选参数：`-Filter g` 只跑名字含 g 的用例，`-Keep` 保留沙箱供排查，`-AssumeNoWindow` 强制按「拿不到窗口」处理
 - **需要真窗口**：131 条里有 5 条（用例 a / g / n3）依赖「假进程能弹出真窗口」。在隐藏窗口的会话里跑（CI、受限终端、后台任务），这 5 条会标 `SKIP` 而不是 `FAIL` —— 那是环境不给窗口，不是守护逻辑坏了；结尾会打印 `skipped: N` 并提示去桌面 PowerShell 复验
 
